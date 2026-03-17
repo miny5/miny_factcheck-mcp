@@ -179,7 +179,8 @@ const TIER2_DOMAINS: Record<string, DomainInfo> = {
     "en.wikipedia.org": { authority: "AUTH:MED", category: "reference", name: "Wikipedia" },
     "ko.wikipedia.org": { authority: "AUTH:MED", category: "reference", name: "위키백과" },
     "britannica.com": { authority: "AUTH:MED", category: "reference", name: "Britannica" },
-    "namu.wiki": { authority: "AUTH:MED", category: "reference", name: "나무위키" },
+    // [개선 #12] 나무위키는 누구나 편집 가능 — AUTH:LOW로 하향
+    "namu.wiki": { authority: "AUTH:LOW", category: "reference", name: "나무위키" },
 
     // === 테크 전문 ===
     "techcrunch.com": { authority: "AUTH:MED", category: "tech", name: "TechCrunch" },

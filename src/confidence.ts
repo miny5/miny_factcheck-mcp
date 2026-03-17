@@ -3,6 +3,10 @@
  * 
  * 증거 배열을 입력받아 수학 공식으로 신뢰도를 계산하고,
  * 보정 규칙을 자동 적용하여 최종 판정을 내립니다.
+ * 
+ * v1.1 개선사항:
+ * - [#7] 단일 출처 캡: AUTH:HIGH 공식 기관이면 85점 허용
+ * - [#8] MISLEADING 판정 로직 추가
  */
 
 import type { SourceQualityScore } from "./source-scorer.js";
@@ -86,8 +90,13 @@ export function calculateConfidence(input: ConfidenceInput): ConfidenceResult {
     if (totalAgreeing >= 3) {
         baseScore = Math.min(100, baseScore * 1.1); // 3개+ 동의 출처 보너스
     }
+
+    // [개선 #7] 단일 출처 캡 — AUTH:HIGH 공식 기관이면 85점, 그 외 65점
     if (totalAgreeing === 1 && totalContradicting === 0) {
-        baseScore = Math.min(baseScore, 65); // 단일 출처 캡
+        const singleSource = input.agreeingSources[0];
+        const isHighAuthority = singleSource.authority === "AUTH:HIGH";
+        const cap = isHighAuthority ? 85 : 65;
+        baseScore = Math.min(baseScore, cap);
     }
 
     // === 보정 규칙 적용 ===
@@ -169,6 +178,15 @@ export function calculateConfidence(input: ConfidenceInput): ConfidenceResult {
     } else if (totalContradicting > 0 && totalAgreeing > 0 && totalContradicting >= totalAgreeing * 0.5) {
         verdict = "MIXED";
         verdictEmoji = "⚠️";
+        // [개선 #8] MISLEADING 판정: 동의 출처가 많지만 강한 맥락 왜곡 반증 발견
+    } else if (
+        totalAgreeing >= 2 &&
+        input.devilsAdvocateFound &&
+        (input.devilsAdvocateStrength === "moderate" || input.devilsAdvocateStrength === "strong") &&
+        finalScore >= 50
+    ) {
+        verdict = "MISLEADING";
+        verdictEmoji = "🟡";
     } else if (finalScore >= 90) {
         verdict = "TRUE";
         verdictEmoji = "✅";
@@ -240,7 +258,7 @@ function buildExplanation(
             parts.push(`출처 간 의견이 갈립니다 (동의 ${totalAgreeing}건, 모순 ${totalContradicting}건). 어느 부분이 사실인지 구분이 필요합니다.`);
             break;
         case "MISLEADING":
-            parts.push(`기술적으로는 사실이나, 프레이밍이 합리적 해석을 왜곡하는 핵심 맥락이 누락되었습니다.`);
+            parts.push(`기술적으로는 사실이나(동의 ${totalAgreeing}건), Devil's Advocate 분석에서 맥락 왜곡 또는 핵심 정보 누락이 감지되었습니다 (반증 강도: ${input.devilsAdvocateStrength}).`);
             break;
         case "FALSE":
             parts.push(`주장에 반하는 강력한 증거가 있으며, 1차 출처와 불일치합니다.`);

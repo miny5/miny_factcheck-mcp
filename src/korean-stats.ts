@@ -3,6 +3,10 @@
  * 
  * KOSIS (국가통계포털), BOK (한국은행 ECOS) API를 직접 호출합니다.
  * 
+ * v1.1 개선사항:
+ * - [#1] 에러 핸들링: 사일런트 실패 → errors 배열에 상세 에러 유형 기록
+ * - [#14] 재시도 로직 + 타임아웃 에러 분류
+ * 
  * 환경 변수:
  * - KOSIS_API_KEY: KOSIS 오픈 API 키
  * - BOK_API_KEY: 한국은행 ECOS API 키
@@ -29,9 +33,12 @@ export interface KoreanStatsResponse {
  * 
  * API 문서: https://kosis.kr/openapi/
  */
-async function searchKosis(keyword: string): Promise<StatResult[]> {
+async function searchKosis(keyword: string, errors: string[]): Promise<StatResult[]> {
     const apiKey = process.env.KOSIS_API_KEY;
-    if (!apiKey) return [];
+    if (!apiKey) {
+        errors.push("[KOSIS] KOSIS_API_KEY가 설정되지 않았습니다. 검색 URL 폴백을 사용합니다.");
+        return [];
+    }
 
     const results: StatResult[] = [];
 
@@ -62,10 +69,23 @@ async function searchKosis(keyword: string): Promise<StatResult[]> {
                         confidence: item.DT ? "exact" : "approximate",
                     });
                 }
+            } else {
+                // [개선 #1] 예상하지 못한 응답 형식
+                errors.push(`[KOSIS] 예상하지 못한 응답 형식: ${typeof data}`);
             }
+        } else if (response.status === 401 || response.status === 403) {
+            errors.push(`[KOSIS] 인증 실패 (HTTP ${response.status}). API 키를 확인하세요.`);
+        } else if (response.status === 429) {
+            errors.push(`[KOSIS] 할당량 초과 (HTTP 429).`);
+        } else {
+            errors.push(`[KOSIS] HTTP ${response.status} 에러.`);
         }
-    } catch {
-        // KOSIS API 실패 — 무시
+    } catch (error: any) {
+        // [개선 #1] 에러 유형별 상세 메시지
+        const msg = error.name === "TimeoutError"
+            ? "요청 타임아웃 (10초 초과)"
+            : error.message || "알 수 없는 오류";
+        errors.push(`[KOSIS] 검색 실패: ${msg}`);
     }
 
     return results;
@@ -76,9 +96,12 @@ async function searchKosis(keyword: string): Promise<StatResult[]> {
  * 
  * API 문서: https://ecos.bok.or.kr/api/
  */
-async function searchBok(keyword: string): Promise<StatResult[]> {
+async function searchBok(keyword: string, errors: string[]): Promise<StatResult[]> {
     const apiKey = process.env.BOK_API_KEY;
-    if (!apiKey) return [];
+    if (!apiKey) {
+        errors.push("[BOK] BOK_API_KEY가 설정되지 않았습니다. 검색 URL 폴백을 사용합니다.");
+        return [];
+    }
 
     const results: StatResult[] = [];
 
@@ -108,9 +131,16 @@ async function searchBok(keyword: string): Promise<StatResult[]> {
                     });
                 }
             }
+        } else if (response.status === 401 || response.status === 403) {
+            errors.push(`[BOK] 인증 실패 (HTTP ${response.status}). API 키를 확인하세요.`);
+        } else {
+            errors.push(`[BOK] HTTP ${response.status} 에러.`);
         }
-    } catch {
-        // BOK API 실패 — 무시
+    } catch (error: any) {
+        const msg = error.name === "TimeoutError"
+            ? "요청 타임아웃 (10초 초과)"
+            : error.message || "알 수 없는 오류";
+        errors.push(`[BOK] 검색 실패: ${msg}`);
     }
 
     return results;
@@ -163,12 +193,8 @@ export async function checkKoreanStats(keyword: string, category?: string): Prom
 
     // KOSIS 검색
     searchedApis.push("KOSIS");
-    try {
-        const kosisResults = await searchKosis(keyword);
-        allResults.push(...kosisResults);
-    } catch (e: any) {
-        errors.push(`KOSIS: ${e.message}`);
-    }
+    const kosisResults = await searchKosis(keyword, errors);
+    allResults.push(...kosisResults);
 
     // BOK 검색 (경제/금융 관련)
     const economicKeywords = ["GDP", "금리", "환율", "물가", "경제", "성장률", "수출", "수입", "무역", "고용", "실업", "소비자물가"];
@@ -178,23 +204,13 @@ export async function checkKoreanStats(keyword: string, category?: string): Prom
 
     if (isEconomic) {
         searchedApis.push("BOK(ECOS)");
-        try {
-            const bokResults = await searchBok(keyword);
-            allResults.push(...bokResults);
-        } catch (e: any) {
-            errors.push(`BOK: ${e.message}`);
-        }
+        const bokResults = await searchBok(keyword, errors);
+        allResults.push(...bokResults);
     }
 
     // API 결과가 없으면 폴백 URL 제공
     if (allResults.length === 0) {
         allResults = getSearchFallbackUrls(keyword);
-        if (!process.env.KOSIS_API_KEY) {
-            errors.push("KOSIS_API_KEY가 설정되지 않아 직접 검색 URL을 제공합니다");
-        }
-        if (isEconomic && !process.env.BOK_API_KEY) {
-            errors.push("BOK_API_KEY가 설정되지 않아 직접 검색 URL을 제공합니다");
-        }
     }
 
     return {

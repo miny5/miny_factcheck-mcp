@@ -1,6 +1,6 @@
 {
     "name": "miny_factcheck-mcp",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Genspark 수준 고퀄리티 팩트체크 MCP 서버 — 8개 Tool, 실제 HTTP 실행",
     "type": "module",
     "main": "dist/index.js",
@@ -10,7 +10,9 @@
     "scripts": {
         "build": "tsc",
         "start": "node dist/index.js",
-        "dev": "tsc && node dist/index.js"
+        "dev": "tsc && node dist/index.js",
+        "test": "vitest run",
+        "test:watch": "vitest"
     },
     "dependencies": {
         "@modelcontextprotocol/sdk": "^1.12.1",
@@ -19,6 +21,7 @@
     },
     "devDependencies": {
         "typescript": "^5.7.0",
-        "@types/node": "^22.0.0"
+        "@types/node": "^22.0.0",
+        "vitest": "^3.0.0"
     }
 }

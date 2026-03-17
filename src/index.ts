@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 
 /**
- * miny_factcheck-mcp v1.0.0
+ * miny_factcheck-mcp v1.1.0
  *
  * Genspark 수준 고퀄리티 팩트체크 MCP 서버
  * 
- * 8개 Tool:
- * 1. generate_search_queries  — 5전략 검색 쿼리 자동 생성
- * 2. search_evidence          — 실제 HTTP 웹 검색
- * 3. extract_page_content     — URL 본문 추출 (cheerio)
- * 4. score_source_quality     — 3차원 소스 품질 채점
- * 5. check_korean_stats       — 한국 공식 통계 API
- * 6. detect_duplicates        — Wire-copy + 중복 감지
- * 7. calculate_confidence     — 수학적 신뢰도 계산
- * 8. format_report            — Sparkpage 보고서 생성
+ * v1.1 개선사항:
+ * - 에러 핸들링 개선 (사일런트 실패 → warnings)
+ * - 검색 병렬 실행 + 캐싱 + Rate Limiting/재시도
+ * - JS 렌더링 미지원 경고 + Readability 스타일 추출
+ * - 한국어 복합 조사 패턴 대폭 확대
+ * - Google 도메인 필터 버그 수정
+ * - MISLEADING 판정 로직 추가
+ * - 단일 출처 캡 AUTH:HIGH 상향
+ * - 나무위키 AUTH:LOW 하향
+ * - sort() 원본 변경 버그 수정
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -32,7 +33,7 @@ import { getDomainAuthority } from "./domains.js";
 
 const server = new McpServer({
     name: "miny_factcheck-mcp",
-    version: "1.0.0",
+    version: "1.1.0",
 });
 
 // ═══════════════════════════════════════
@@ -114,9 +115,10 @@ server.tool(
     "URL에서 본문 텍스트, 발행일, 저자, 핵심 팩트(숫자/날짜/비율)를 추출합니다. cheerio로 HTML을 파싱하여 기사 본문을 깔끔하게 추출합니다.",
     {
         url: z.string().describe("콘텐츠를 추출할 URL"),
+        maxLength: z.number().optional().describe("본문 최대 글자수 (기본 5000자)"),
     },
-    async ({ url }) => {
-        const content = await extractPageContent(url);
+    async ({ url, maxLength }) => {
+        const content = await extractPageContent(url, maxLength ?? 5000);
         return {
             content: [{ type: "text" as const, text: JSON.stringify(content, null, 2) }],
         };
@@ -365,7 +367,7 @@ server.tool(
 async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
-    console.error("miny_factcheck-mcp v1.0.0 — 8 tools ready");
+    console.error("miny_factcheck-mcp v1.1.0 — 8 tools ready (15 improvements applied)");
 }
 
 main().catch(console.error);

@@ -3,6 +3,9 @@
  * 
  * Genspark의 Multi-Agent 검색 전략을 자동화합니다.
  * 각 주장에 대해 5가지 전략의 검색 쿼리를 생성합니다.
+ * 
+ * v1.1 개선사항:
+ * - [#4] 한국어 형태소 분석 개선: 복합 조사 패턴 대폭 확대, 복합명사 보존
  */
 
 import { getKoreanOfficialDomains } from "./domains.js";
@@ -50,6 +53,32 @@ const CATEGORY_PRIMARY_DOMAINS: Record<string, string[]> = {
     population: ["kostat.go.kr", "census.gov", "un.org"],
     finance: ["fss.or.kr", "dart.fss.or.kr", "sec.gov", "bloomberg.com"],
 };
+
+// ═══════════════════════════════════════
+// [개선 #4] 한국어 조사/어미 패턴 확대
+// ═══════════════════════════════════════
+
+/**
+ * 한국어 조사/어미 패턴 (복합 조사 포함) — 긴 것부터 매칭
+ */
+const KOREAN_PARTICLES_REGEX = /(?:으로부터|에서의|로부터|에서는|에게서|까지는|까지도|만이|에서|로써|으로|에게|까지|부터|처럼|보다|마다|대로|같이|에는|으며|으면|이며|이면|이라|에도|에서|에는|했다|한다|이다|됐다|된다|하며|하면|하고|이고|이나|지만|는데|든지|였다|했던|했음|하여|되어|있다|없다|겠다|인데|은는|은|는|이|가|을|를|의|에|서|로|도|만|과|와|한|된|될|할|했|하|고|며)(?=\s|$)/g;
+
+/**
+ * 한국어 키워드 추출 — 조사 제거 + 복합명사 보존
+ */
+function extractKoreanKeywords(text: string): string[] {
+    // 영문/숫자/특수문자 제거, 한글만 유지
+    const koreanOnly = text.replace(/[A-Za-z\d,.%$\-=()[\]{}!?~…/\\:;'"]/g, " ");
+
+    // 조사/어미 제거
+    const cleaned = koreanOnly.replace(KOREAN_PARTICLES_REGEX, " ");
+
+    // 공백 기준 분리, 2글자 이상
+    const words = cleaned.split(/\s+/).filter(w => w.length >= 2);
+
+    // 중복 제거
+    return [...new Set(words)];
+}
 
 /**
  * 주장에 대한 5전략 검색 쿼리를 생성합니다.
@@ -130,17 +159,15 @@ export function generateSearchQueries(
  * Precision: 원문에서 핵심 키워드 + 날짜 한정어 추가
  */
 function buildPrecisionQuery(claim: string, temporal: TemporalClass, year: number): string {
-    // 숫자, 고유명사, 키워드 추출
-    const numbers = claim.match(/\d[\d,.]*\s*(%|억|만|조|위|명|달러)?/g) || [];
     const yearStr = temporal !== "STATIC" ? ` ${year}` : "";
 
-    // 핵심 키워드만 남기기 (조사/접속사 제거)
-    const cleaned = claim
-        .replace(/[은는이가을를의에서로도까지](?=\s|$)/g, "")
-        .replace(/[.!?~…]/g, "")
-        .trim();
+    // [개선 #4] 개선된 키워드 추출
+    const keywords = extractKoreanKeywords(claim);
+    const englishWords = claim.match(/[A-Za-z][\w.-]*/g) || [];
+    const numbers = claim.match(/\d[\d,.]*\s*(%|억|만|조|위|명|달러)?/g) || [];
 
-    return `${cleaned}${yearStr}`;
+    const combined = [...keywords.slice(0, 5), ...englishWords, ...numbers].join(" ");
+    return `${combined}${yearStr}`.trim();
 }
 
 /**
@@ -153,12 +180,8 @@ function buildRecallQuery(claim: string): string {
     // 숫자 추출
     const numbers = claim.match(/\d[\d,.]*(?:\s*%)?/g) || [];
 
-    // 한국어 핵심 명사 (간단한 추출)
-    const koreanNouns = claim
-        .replace(/[A-Za-z\d,.%]/g, "")
-        .replace(/[은는이가을를의에서로도만까지와과에게한다았었했하고있는된될할]/g, " ")
-        .split(/\s+/)
-        .filter(w => w.length >= 2);
+    // [개선 #4] 개선된 한국어 키워드 추출
+    const koreanNouns = extractKoreanKeywords(claim);
 
     // 영문으로 변환된 키워드 조합
     const keywords = [...englishWords, ...numbers, ...koreanNouns.slice(0, 3)];
@@ -169,25 +192,21 @@ function buildRecallQuery(claim: string): string {
  * Primary Source: 1차 출처용 간결한 쿼리
  */
 function buildPrimaryQuery(claim: string): string {
-    // 숫자와 핵심 명사만 추출
-    const core = claim
-        .replace(/[은는이가을를의에서로도](?=\s|$)/g, "")
-        .replace(/[.!?~…]/g, "")
-        .trim();
+    // [개선 #4] 개선된 키워드 추출
+    const keywords = extractKoreanKeywords(claim);
+    const englishWords = claim.match(/[A-Za-z][\w.-]*/g) || [];
+    const numbers = claim.match(/\d[\d,.]*\s*(%|억|만|조|위|명|달러)?/g) || [];
 
-    return core.slice(0, 80);
+    return [...keywords.slice(0, 4), ...englishWords, ...numbers].join(" ").trim().slice(0, 80);
 }
 
 /**
  * Contradiction: Devil's Advocate 반증 쿼리
  */
 function buildContradictionQueries(claim: string): { ko: string; en: string } {
-    // 핵심 주제 추출
-    const core = claim
-        .replace(/[은는이가을를의에서로도만까지](?=\s|$)/g, "")
-        .replace(/[.!?~…]/g, "")
-        .trim()
-        .slice(0, 50);
+    // [개선 #4] 개선된 핵심 주제 추출
+    const keywords = extractKoreanKeywords(claim).slice(0, 4);
+    const core = keywords.join(" ") || claim.slice(0, 50);
 
     // 영어 단어 추출
     const englishParts = claim.match(/[A-Za-z][\w.-]*/g) || [];
@@ -208,7 +227,7 @@ function buildContradictionQueries(claim: string): { ko: string; en: string } {
  * Local Language: 교차 언어 쿼리
  */
 function buildLocalLanguageQuery(claim: string): string {
-    // 영어 부분이 있으면 그대로, 없으면 핵심 키워드 영문 변환 시도
+    // 영어 부분이 있으면 그대로, 없으면 핵심 키워드 추출
     const englishParts = claim.match(/[A-Za-z][\w.-]*/g) || [];
     const numbers = claim.match(/\d[\d,.]*(?:\s*%)?/g) || [];
 
@@ -216,14 +235,8 @@ function buildLocalLanguageQuery(claim: string): string {
         return [...englishParts, ...numbers].join(" ");
     }
 
-    // 한국어만 있는 경우: 핵심 키워드 추출
-    const koreanNouns = claim
-        .replace(/[A-Za-z\d,.%]/g, "")
-        .replace(/[은는이가을를의에서로도만까지와과에게한다았었했하고있는된될할]/g, " ")
-        .split(/\s+/)
-        .filter(w => w.length >= 2)
-        .slice(0, 4);
-
+    // [개선 #4] 한국어만 있는 경우: 개선된 키워드 추출
+    const koreanNouns = extractKoreanKeywords(claim).slice(0, 4);
     return koreanNouns.join(" ") + " statistics data";
 }
 

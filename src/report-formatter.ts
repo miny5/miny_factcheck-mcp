@@ -107,8 +107,9 @@ export function formatReport(report: FullReport): string {
         const claimShort = claim.atomicClaim.length > 40
             ? claim.atomicClaim.slice(0, 40) + "..."
             : claim.atomicClaim;
+        // [개선 #15] 원본 배열 변경 방지 — spread로 복사 후 정렬
         const bestSource = claim.sources.length > 0
-            ? claim.sources.sort((a, b) => b.qualityScore - a.qualityScore)[0]
+            ? [...claim.sources].sort((a, b) => b.qualityScore - a.qualityScore)[0]
             : null;
         const sourceStr = bestSource ? bestSource.domainName : "없음";
         const tagsStr = bestSource ? bestSource.tags : "-";
