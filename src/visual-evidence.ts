@@ -1,12 +1,14 @@
 /**
- * visual-evidence.ts — 시각적 증거 보고서 HTML 생성기
+ * visual-evidence.ts — 증거 중심 시각적 보고서 생성기 v2
  *
- * 팩트체크 결과를 인터랙티브 HTML 보고서로 생성합니다.
- * - 원문에서 핵심 주장 하이라이트
- * - 증거 텍스트에서 관련 부분 색상 강조 (녹색=지지, 빨간색=반박)
- * - 출처 품질 배지
- * - 신뢰도 게이지 차트
- * - 판정별 상세 설명
+ * 핵심 철학: 원문(프롬프트) 하이라이트가 아니라,
+ * 실제 수집한 출처 페이지의 콘텐츠를 "브라우저 캡처"처럼 보여주고
+ * 그 안에서 핵심 증거 부분을 하이라이트합니다.
+ *
+ * - 출처별 "브라우저 프레임" UI (URL 바 + 페이지 콘텐츠)
+ * - 출처 콘텐츠 내 핵심 증거를 색상으로 강조
+ * - 주장과 증거의 대조 레이아웃
+ * - 출처 품질 배지 오버레이
  */
 
 import type { Verdict } from "./confidence.js";
@@ -35,16 +37,22 @@ export interface VisualSource {
     domainName: string;
     url: string;
     title: string;
+    /** 출처에서 추출한 실제 본문 텍스트 (extract_page_content 결과) */
     snippet: string;
     authority: string;
     qualityScore: number;
     stance: "supporting" | "contradicting" | "neutral";
+    /** 출처 발행일 */
+    publishDate?: string;
 }
 
 export interface EvidenceHighlight {
+    /** 하이라이트할 텍스트 (출처 본문에서 발췌) */
     text: string;
     type: "claim" | "supporting" | "contradicting" | "key-fact";
+    /** 어느 출처에서 온 텍스트인지 */
     source?: string;
+    /** 이 하이라이트가 왜 중요한지 AI의 설명 */
     context?: string;
 }
 
@@ -60,11 +68,8 @@ export interface VisualReportInput {
 // HTML 생성
 // ═══════════════════════════════════════
 
-/**
- * 팩트체크 결과를 시각적 HTML 보고서로 생성합니다.
- */
 export function generateVisualReport(input: VisualReportInput): string {
-    const { title, inputText, claims, executedAt, searchMode } = input;
+    const { title, claims, executedAt, searchMode } = input;
 
     const trueCount = claims.filter(c => c.verdict === "TRUE" || c.verdict === "LIKELY_TRUE").length;
     const falseCount = claims.filter(c => c.verdict === "FALSE" || c.verdict === "LIKELY_FALSE").length;
@@ -74,475 +79,443 @@ export function generateVisualReport(input: VisualReportInput): string {
         ? Math.round(claims.reduce((sum, c) => sum + c.confidence, 0) / claims.length)
         : 0;
 
-    // 원문에서 주장 부분 하이라이트
-    const highlightedInput = highlightClaimsInText(inputText, claims);
-
-    const claimCards = claims.map(c => renderClaimCard(c)).join("\n");
+    const claimSections = claims.map(c => renderClaimSection(c)).join("\n");
 
     return `<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${escapeHtml(title)}</title>
-<style>
-${getStyles()}
-</style>
+<title>${esc(title)}</title>
+<style>${getStyles()}</style>
 </head>
 <body>
 <div class="container">
-    <!-- 헤더 -->
+
     <header class="report-header">
         <div class="header-badge">${searchMode}</div>
-        <h1>${escapeHtml(title)}</h1>
-        <p class="meta">${executedAt} | ${claims.length}건 검증 완료</p>
+        <h1>${esc(title)}</h1>
+        <p class="meta">${executedAt} | ${claims.length}건 검증</p>
     </header>
 
     <!-- 종합 요약 -->
     <section class="summary-section">
-        <h2>종합 판정</h2>
         <div class="summary-grid">
-            <div class="summary-card summary-true">
-                <div class="summary-number">${trueCount}</div>
-                <div class="summary-label">사실</div>
-            </div>
-            <div class="summary-card summary-false">
-                <div class="summary-number">${falseCount}</div>
-                <div class="summary-label">거짓</div>
-            </div>
-            <div class="summary-card summary-mixed">
-                <div class="summary-number">${mixedCount}</div>
-                <div class="summary-label">혼합/오해</div>
-            </div>
-            ${otherCount > 0 ? `<div class="summary-card summary-other">
-                <div class="summary-number">${otherCount}</div>
-                <div class="summary-label">기타</div>
-            </div>` : ""}
+            <div class="summary-card summary-true"><div class="summary-number">${trueCount}</div><div class="summary-label">사실</div></div>
+            <div class="summary-card summary-false"><div class="summary-number">${falseCount}</div><div class="summary-label">거짓</div></div>
+            <div class="summary-card summary-mixed"><div class="summary-number">${mixedCount}</div><div class="summary-label">혼합</div></div>
+            ${otherCount > 0 ? `<div class="summary-card summary-other"><div class="summary-number">${otherCount}</div><div class="summary-label">기타</div></div>` : ""}
         </div>
-        <div class="confidence-gauge">
-            <div class="gauge-label">평균 신뢰도</div>
-            <div class="gauge-bar">
-                <div class="gauge-fill" style="width: ${avgConfidence}%; background: ${getConfidenceColor(avgConfidence)};">
-                    ${avgConfidence}%
-                </div>
-            </div>
-        </div>
+        <div class="gauge-bar"><div class="gauge-fill" style="width:${avgConfidence}%;background:${confidenceColor(avgConfidence)}">${avgConfidence}%</div></div>
     </section>
 
-    <!-- 원문 + 하이라이트 -->
-    <section class="original-text-section">
-        <h2>원문 분석</h2>
-        <div class="highlight-legend">
-            <span class="legend-item"><span class="legend-dot claim-highlight"></span> 검증 대상 주장</span>
-            <span class="legend-item"><span class="legend-dot supporting-highlight"></span> 사실 확인됨</span>
-            <span class="legend-item"><span class="legend-dot contradicting-highlight"></span> 거짓/오류</span>
-            <span class="legend-item"><span class="legend-dot mixed-highlight"></span> 혼합/불확실</span>
-        </div>
-        <div class="original-text">
-            ${highlightedInput}
-        </div>
-    </section>
+    <!-- 범례 -->
+    <div class="legend">
+        <span class="legend-item"><span class="dot dot-support"></span> 지지 증거</span>
+        <span class="legend-item"><span class="dot dot-contra"></span> 반박 증거</span>
+        <span class="legend-item"><span class="dot dot-keyfact"></span> 핵심 수치</span>
+    </div>
 
-    <!-- 개별 주장 카드 -->
-    <section class="claims-section">
-        <h2>상세 검증 결과</h2>
-        ${claimCards}
-    </section>
+    <!-- 주장별 증거 섹션 -->
+    ${claimSections}
 
-    <!-- 푸터 -->
     <footer class="report-footer">
-        <p>miny_factcheck-mcp v1.2.0 | ${searchMode} | ${new Date().toISOString().split("T")[0]}</p>
-        <p class="disclaimer">이 보고서는 AI 기반 자동 팩트체크 결과입니다. 중요한 의사결정에는 전문가 검증을 권장합니다.</p>
+        <p>miny_factcheck-mcp v1.3.0 | ${searchMode}</p>
+        <p class="disclaimer">AI 기반 자동 팩트체크 결과입니다. 중요한 의사결정에는 전문가 검증을 권장합니다.</p>
     </footer>
-</div>
 
-<script>
-${getScript()}
-</script>
+</div>
+<script>${getScript()}</script>
 </body>
 </html>`;
 }
 
 // ═══════════════════════════════════════
-// 개별 주장 카드 렌더링
+// 주장 섹션 렌더링
 // ═══════════════════════════════════════
 
-function renderClaimCard(claim: VisualClaimEvidence): string {
-    const verdictClass = getVerdictClass(claim.verdict);
-    const confidenceColor = getConfidenceColor(claim.confidence);
+function renderClaimSection(claim: VisualClaimEvidence): string {
+    const vc = verdictClass(claim.verdict);
 
-    const sourcesHtml = claim.sources.map(s => renderSourceCard(s)).join("\n");
-    const highlightsHtml = claim.highlights.map(h => renderHighlight(h)).join("\n");
+    // 출처별 브라우저 프레임
+    const sourceFrames = claim.sources.map(s =>
+        renderBrowserFrame(s, claim.atomicClaim, claim.highlights)
+    ).join("\n");
 
     return `
-    <div class="claim-card ${verdictClass}" id="claim-${claim.id}">
-        <div class="claim-header">
-            <span class="verdict-badge ${verdictClass}">
-                ${claim.verdictEmoji} ${getVerdictLabel(claim.verdict)}
-            </span>
-            <span class="claim-id">#${claim.id}</span>
-            <span class="claim-meta">${claim.category} | ${claim.temporalClass}</span>
+    <section class="claim-section" id="claim-${claim.id}">
+
+        <!-- 주장 헤더 -->
+        <div class="claim-banner ${vc}">
+            <div class="claim-banner-left">
+                <span class="verdict-pill ${vc}">${claim.verdictEmoji} ${verdictLabel(claim.verdict)}</span>
+                <span class="confidence-pill">${claim.confidence}/100</span>
+            </div>
+            <span class="claim-id">#${claim.id} ${claim.category}</span>
         </div>
 
-        <div class="claim-body">
-            <div class="claim-text">
-                <h3>검증 주장</h3>
-                <p class="atomic-claim">"${escapeHtml(claim.atomicClaim)}"</p>
-                ${claim.originalText !== claim.atomicClaim ? `<p class="original-claim">원문: ${escapeHtml(claim.originalText)}</p>` : ""}
-            </div>
-
-            <div class="confidence-section">
-                <div class="confidence-meter">
-                    <div class="meter-bar">
-                        <div class="meter-fill" style="width: ${claim.confidence}%; background: ${confidenceColor};"></div>
-                    </div>
-                    <span class="confidence-value">${claim.confidence}/100</span>
-                </div>
-            </div>
+        <!-- 검증 주장 -->
+        <div class="claim-statement">
+            <p>"${esc(claim.atomicClaim)}"</p>
         </div>
 
-        <!-- 판정 설명 -->
-        <div class="verdict-explanation">
-            <h4>판정 근거</h4>
-            <p>${escapeHtml(claim.explanation)}</p>
-            ${claim.correctionSuggestion ? `
-            <div class="correction-box">
-                <strong>수정 제안:</strong> ${escapeHtml(claim.correctionSuggestion)}
-            </div>` : ""}
+        <!-- 판정 근거 -->
+        <div class="verdict-reason">
+            <p>${esc(claim.explanation)}</p>
+            ${claim.correctionSuggestion ? `<div class="correction-box">${esc(claim.correctionSuggestion)}</div>` : ""}
         </div>
 
-        <!-- 증거 하이라이트 -->
-        ${highlightsHtml.length > 0 ? `
-        <div class="evidence-highlights">
-            <h4>핵심 증거 <span class="toggle-btn" onclick="toggleSection(this)">펼치기</span></h4>
-            <div class="highlights-content collapsed">
-                ${highlightsHtml}
+        <!-- 실제 출처 증거 (브라우저 프레임) -->
+        ${claim.sources.length > 0 ? `
+        <div class="evidence-section">
+            <h3>수집된 증거 자료 (${claim.sources.length}건)</h3>
+            ${sourceFrames}
+        </div>` : `
+        <div class="no-evidence">출처를 찾지 못했습니다.</div>`}
+
+    </section>`;
+}
+
+// ═══════════════════════════════════════
+// 브라우저 프레임 (핵심!)
+// ═══════════════════════════════════════
+
+/**
+ * 출처 콘텐츠를 브라우저 캡처처럼 보여주고,
+ * 그 안에서 핵심 증거 부분을 하이라이트합니다.
+ */
+function renderBrowserFrame(
+    source: VisualSource,
+    claimText: string,
+    highlights: EvidenceHighlight[],
+): string {
+    const stanceClass = source.stance === "supporting" ? "frame-support"
+        : source.stance === "contradicting" ? "frame-contra"
+        : "frame-neutral";
+    const stanceLabel = source.stance === "supporting" ? "지지"
+        : source.stance === "contradicting" ? "반박"
+        : "중립";
+    const stanceIcon = source.stance === "supporting" ? "&#10003;"
+        : source.stance === "contradicting" ? "&#10007;"
+        : "&#8212;";
+
+    const authorityStars = source.authority.includes("HIGH") ? "&#9733;&#9733;&#9733;"
+        : source.authority.includes("MED") ? "&#9733;&#9733;"
+        : "&#9733;";
+
+    // 출처 본문에서 하이라이트 적용
+    const annotatedContent = applyHighlightsToContent(source.snippet, highlights, source.domainName);
+
+    // 해당 출처와 매칭되는 하이라이트의 설명(context) 수집
+    const relevantAnnotations = highlights
+        .filter(h => !h.source || h.source === source.domainName || h.source === source.domain)
+        .filter(h => h.context)
+        .map(h => renderAnnotation(h));
+
+    return `
+    <div class="browser-frame ${stanceClass}">
+
+        <!-- 브라우저 타이틀 바 -->
+        <div class="browser-titlebar">
+            <div class="browser-dots">
+                <span class="dot-red"></span><span class="dot-yellow"></span><span class="dot-green"></span>
             </div>
+            <div class="browser-url">
+                <span class="url-lock">&#128274;</span>
+                <span class="url-text">${esc(source.url.length > 70 ? source.url.slice(0, 70) + "..." : source.url)}</span>
+            </div>
+            <a href="${esc(source.url)}" target="_blank" rel="noopener" class="url-open" title="원본 페이지 열기">&#8599;</a>
+        </div>
+
+        <!-- 출처 메타 오버레이 -->
+        <div class="source-meta-bar">
+            <span class="source-name">${esc(source.domainName)}</span>
+            <span class="source-stars">${authorityStars}</span>
+            <span class="source-score">${source.qualityScore}점</span>
+            ${source.publishDate ? `<span class="source-date">${esc(source.publishDate)}</span>` : ""}
+            <span class="stance-pill ${stanceClass}">${stanceIcon} ${stanceLabel}</span>
+        </div>
+
+        <!-- 페이지 콘텐츠 (실제 출처 텍스트 + 하이라이트) -->
+        <div class="browser-content">
+            <h4 class="page-title">${esc(source.title)}</h4>
+            <div class="page-body">${annotatedContent}</div>
+        </div>
+
+        <!-- 증거 해석 주석 -->
+        ${relevantAnnotations.length > 0 ? `
+        <div class="annotations">
+            <div class="annotation-header">왜 이 부분이 중요한가</div>
+            ${relevantAnnotations.join("\n")}
         </div>` : ""}
 
-        <!-- 출처 목록 -->
-        ${sourcesHtml.length > 0 ? `
-        <div class="sources-section">
-            <h4>출처 (${claim.sources.length}건)</h4>
-            <div class="sources-grid">
-                ${sourcesHtml}
-            </div>
-        </div>` : ""}
-    </div>`;
-}
-
-function renderSourceCard(source: VisualSource): string {
-    const stanceClass = source.stance === "supporting" ? "source-supporting"
-        : source.stance === "contradicting" ? "source-contradicting"
-        : "source-neutral";
-    const authorityBadge = getAuthorityBadge(source.authority);
-
-    // 스니펫에서 핵심 부분 볼드 처리
-    const highlightedSnippet = highlightKeyFacts(escapeHtml(source.snippet));
-
-    return `
-    <div class="source-card ${stanceClass}">
-        <div class="source-header">
-            <span class="authority-badge">${authorityBadge}</span>
-            <a href="${escapeHtml(source.url)}" target="_blank" rel="noopener" class="source-domain">${escapeHtml(source.domainName)}</a>
-            <span class="quality-score">${source.qualityScore}점</span>
-        </div>
-        <p class="source-title">${escapeHtml(source.title)}</p>
-        <p class="source-snippet">${highlightedSnippet}</p>
-        <div class="source-stance">
-            ${source.stance === "supporting" ? '<span class="stance-tag supporting">지지</span>'
-            : source.stance === "contradicting" ? '<span class="stance-tag contradicting">반박</span>'
-            : '<span class="stance-tag neutral">중립</span>'}
-        </div>
-    </div>`;
-}
-
-function renderHighlight(highlight: EvidenceHighlight): string {
-    const typeClass = highlight.type === "supporting" ? "hl-supporting"
-        : highlight.type === "contradicting" ? "hl-contradicting"
-        : highlight.type === "key-fact" ? "hl-keyfact"
-        : "hl-claim";
-
-    return `
-    <div class="highlight-item ${typeClass}">
-        <span class="hl-type-badge">${getHighlightLabel(highlight.type)}</span>
-        <span class="hl-text">"${escapeHtml(highlight.text)}"</span>
-        ${highlight.source ? `<span class="hl-source">— ${escapeHtml(highlight.source)}</span>` : ""}
-        ${highlight.context ? `<p class="hl-context">${escapeHtml(highlight.context)}</p>` : ""}
     </div>`;
 }
 
 // ═══════════════════════════════════════
-// 원문 하이라이트
+// 출처 본문 하이라이트 적용
 // ═══════════════════════════════════════
 
-function highlightClaimsInText(text: string, claims: VisualClaimEvidence[]): string {
-    if (!text) return "<em>(원문 없음)</em>";
+/**
+ * 출처 본문 텍스트에서 highlights에 해당하는 부분을 찾아
+ * <mark> 태그로 감싸서 시각적으로 강조합니다.
+ */
+function applyHighlightsToContent(
+    content: string,
+    highlights: EvidenceHighlight[],
+    sourceName: string,
+): string {
+    let html = esc(content);
 
-    let result = escapeHtml(text);
+    // 이 출처에 해당하는 하이라이트만 필터
+    const relevant = highlights.filter(h =>
+        !h.source || h.source === sourceName
+    );
 
-    // 각 주장의 원문을 찾아서 하이라이트
-    for (const claim of claims) {
-        const escapedClaim = escapeHtml(claim.originalText);
-        const highlightClass = claim.verdict === "TRUE" || claim.verdict === "LIKELY_TRUE"
-            ? "supporting-highlight"
-            : claim.verdict === "FALSE" || claim.verdict === "LIKELY_FALSE"
-            ? "contradicting-highlight"
-            : "mixed-highlight";
+    // 긴 텍스트부터 먼저 매칭 (겹침 방지)
+    const sorted = [...relevant].sort((a, b) => b.text.length - a.text.length);
 
-        // 원문에서 주장 텍스트를 찾아 하이라이트
-        const idx = result.indexOf(escapedClaim);
-        if (idx >= 0) {
-            result = result.slice(0, idx)
-                + `<mark class="${highlightClass}" data-claim-id="${claim.id}" title="${claim.verdictEmoji} ${getVerdictLabel(claim.verdict)} (${claim.confidence}/100)">`
-                + escapedClaim
-                + `</mark>`
-                + result.slice(idx + escapedClaim.length);
-        }
+    for (const hl of sorted) {
+        const escaped = esc(hl.text);
+        const idx = html.indexOf(escaped);
+        if (idx < 0) continue;
+
+        const markClass = hl.type === "supporting" ? "hl-support"
+            : hl.type === "contradicting" ? "hl-contra"
+            : hl.type === "key-fact" ? "hl-keyfact"
+            : "hl-neutral";
+
+        const label = hl.type === "supporting" ? "지지"
+            : hl.type === "contradicting" ? "반박"
+            : hl.type === "key-fact" ? "핵심"
+            : "";
+
+        html = html.slice(0, idx)
+            + `<mark class="${markClass}" title="${esc(hl.context || "")}">`
+            + `<span class="hl-label">${label}</span>`
+            + escaped
+            + `</mark>`
+            + html.slice(idx + escaped.length);
     }
 
-    return result;
+    // 추가: 숫자+단위 자동 하이라이트 (highlights에 없어도)
+    html = autoHighlightNumbers(html);
+
+    return html;
 }
 
 /**
- * 텍스트에서 숫자, 날짜, 비율 등 핵심 팩트를 볼드 처리합니다.
+ * 아직 하이라이트되지 않은 숫자+단위를 약하게 강조합니다.
  */
-function highlightKeyFacts(text: string): string {
-    return text
-        // 숫자 + 단위
-        .replace(/(\d[\d,.]*\s*(?:억|만|조|원|달러|%|위|명|건|개|배|km|kg|톤))/g, '<strong class="key-fact">$1</strong>')
-        // 날짜
-        .replace(/(\d{4}년\s*\d{1,2}월(?:\s*\d{1,2}일)?)/g, '<strong class="key-fact">$1</strong>')
-        .replace(/(\d{4}-\d{2}-\d{2})/g, '<strong class="key-fact">$1</strong>');
+function autoHighlightNumbers(html: string): string {
+    return html.replace(
+        /(?<!<mark[^>]*>)(?<!<[^>]*)(\d[\d,.]*\s*(?:억|만|조|원|달러|%|위|명|건|개|배))/g,
+        '<span class="auto-number">$1</span>',
+    );
+}
+
+function renderAnnotation(hl: EvidenceHighlight): string {
+    const icon = hl.type === "supporting" ? "&#10003;"
+        : hl.type === "contradicting" ? "&#10007;"
+        : "&#9679;";
+    const cls = hl.type === "supporting" ? "ann-support"
+        : hl.type === "contradicting" ? "ann-contra"
+        : "ann-neutral";
+
+    return `<div class="annotation-item ${cls}">
+        <span class="ann-icon">${icon}</span>
+        <span class="ann-text">${esc(hl.context || hl.text)}</span>
+    </div>`;
 }
 
 // ═══════════════════════════════════════
 // 유틸리티
 // ═══════════════════════════════════════
 
-function escapeHtml(text: string): string {
+function esc(text: string): string {
     return text
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
 }
 
-function getVerdictClass(verdict: Verdict): string {
-    switch (verdict) {
-        case "TRUE": case "LIKELY_TRUE": return "verdict-true";
-        case "FALSE": case "LIKELY_FALSE": return "verdict-false";
-        case "MIXED": case "MISLEADING": return "verdict-mixed";
-        case "OUTDATED": return "verdict-outdated";
-        case "UNVERIFIABLE": return "verdict-unverifiable";
-        default: return "verdict-unknown";
-    }
+function verdictClass(v: Verdict): string {
+    if (v === "TRUE" || v === "LIKELY_TRUE") return "vt-true";
+    if (v === "FALSE" || v === "LIKELY_FALSE") return "vt-false";
+    if (v === "MIXED" || v === "MISLEADING") return "vt-mixed";
+    if (v === "OUTDATED") return "vt-outdated";
+    return "vt-unknown";
 }
 
-function getVerdictLabel(verdict: Verdict): string {
-    const labels: Record<string, string> = {
+function verdictLabel(v: Verdict): string {
+    const m: Record<string, string> = {
         TRUE: "사실", LIKELY_TRUE: "대체로 사실", MIXED: "혼합",
         MISLEADING: "오해 소지", LIKELY_FALSE: "대체로 거짓",
         FALSE: "거짓", OUTDATED: "정보 변경됨", UNVERIFIABLE: "확인 불가",
     };
-    return labels[verdict] || verdict;
+    return m[v] || v;
 }
 
-function getConfidenceColor(confidence: number): string {
-    if (confidence >= 80) return "#22c55e";
-    if (confidence >= 60) return "#eab308";
-    if (confidence >= 40) return "#f97316";
+function confidenceColor(c: number): string {
+    if (c >= 80) return "#22c55e";
+    if (c >= 60) return "#eab308";
+    if (c >= 40) return "#f97316";
     return "#ef4444";
 }
 
-function getAuthorityBadge(authority: string): string {
-    if (authority.includes("HIGH")) return "&#9733;&#9733;&#9733;";
-    if (authority.includes("MED")) return "&#9733;&#9733;";
-    return "&#9733;";
-}
-
-function getHighlightLabel(type: string): string {
-    switch (type) {
-        case "supporting": return "지지";
-        case "contradicting": return "반박";
-        case "key-fact": return "핵심";
-        case "claim": return "주장";
-        default: return type;
-    }
-}
-
 // ═══════════════════════════════════════
-// CSS 스타일
+// CSS
 // ═══════════════════════════════════════
 
 function getStyles(): string {
     return `
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-    font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    background: #f8fafc; color: #1e293b; line-height: 1.6;
-}
-.container { max-width: 900px; margin: 0 auto; padding: 24px; }
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Pretendard',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f1f5f9;color:#1e293b;line-height:1.6}
+.container{max-width:960px;margin:0 auto;padding:24px}
 
 /* 헤더 */
-.report-header { text-align: center; padding: 32px 0 24px; border-bottom: 2px solid #e2e8f0; margin-bottom: 24px; }
-.header-badge { display: inline-block; background: #6366f1; color: #fff; padding: 4px 12px; border-radius: 16px; font-size: 12px; font-weight: 600; margin-bottom: 8px; }
-.report-header h1 { font-size: 24px; font-weight: 700; margin: 8px 0; }
-.meta { color: #64748b; font-size: 14px; }
+.report-header{text-align:center;padding:28px 0 20px;margin-bottom:20px}
+.header-badge{display:inline-block;background:#6366f1;color:#fff;padding:3px 10px;border-radius:12px;font-size:11px;font-weight:700;margin-bottom:6px}
+.report-header h1{font-size:22px;font-weight:800;margin:6px 0}
+.meta{color:#64748b;font-size:13px}
 
-/* 종합 요약 */
-.summary-section { margin-bottom: 32px; }
-.summary-section h2 { font-size: 18px; font-weight: 700; margin-bottom: 16px; }
-.summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin-bottom: 20px; }
-.summary-card { text-align: center; padding: 16px; border-radius: 12px; }
-.summary-number { font-size: 32px; font-weight: 800; }
-.summary-label { font-size: 13px; font-weight: 500; margin-top: 4px; }
-.summary-true { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
-.summary-false { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
-.summary-mixed { background: #fefce8; color: #854d0e; border: 1px solid #fef08a; }
-.summary-other { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+/* 종합 */
+.summary-section{margin-bottom:20px}
+.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;margin-bottom:14px}
+.summary-card{text-align:center;padding:14px 8px;border-radius:10px}
+.summary-number{font-size:28px;font-weight:800}
+.summary-label{font-size:12px;font-weight:600;margin-top:2px}
+.summary-true{background:#f0fdf4;color:#166534;border:1px solid #bbf7d0}
+.summary-false{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+.summary-mixed{background:#fefce8;color:#854d0e;border:1px solid #fef08a}
+.summary-other{background:#f1f5f9;color:#475569;border:1px solid #e2e8f0}
+.gauge-bar{background:#e2e8f0;border-radius:8px;height:26px;overflow:hidden}
+.gauge-fill{height:100%;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:13px;min-width:36px;transition:width .6s}
 
-/* 신뢰도 게이지 */
-.confidence-gauge { margin-top: 16px; }
-.gauge-label { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
-.gauge-bar { background: #e2e8f0; border-radius: 8px; height: 28px; overflow: hidden; }
-.gauge-fill { height: 100%; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; font-size: 14px; transition: width 0.8s ease; min-width: 40px; }
+/* 범례 */
+.legend{display:flex;gap:16px;margin-bottom:24px;flex-wrap:wrap}
+.legend-item{display:flex;align-items:center;gap:5px;font-size:12px;color:#64748b}
+.dot{width:10px;height:10px;border-radius:3px}
+.dot-support{background:#22c55e}
+.dot-contra{background:#ef4444}
+.dot-keyfact{background:#3b82f6}
 
-/* 원문 + 하이라이트 */
-.original-text-section { margin-bottom: 32px; }
-.original-text-section h2 { font-size: 18px; font-weight: 700; margin-bottom: 12px; }
-.highlight-legend { display: flex; gap: 16px; margin-bottom: 12px; flex-wrap: wrap; }
-.legend-item { display: flex; align-items: center; gap: 4px; font-size: 13px; color: #64748b; }
-.legend-dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
-.legend-dot.claim-highlight { background: #dbeafe; border: 1px solid #93c5fd; }
-.legend-dot.supporting-highlight { background: #dcfce7; border: 1px solid #86efac; }
-.legend-dot.contradicting-highlight { background: #fee2e2; border: 1px solid #fca5a5; }
-.legend-dot.mixed-highlight { background: #fef9c3; border: 1px solid #fde047; }
-.original-text { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; font-size: 15px; line-height: 1.8; white-space: pre-wrap; }
-mark.supporting-highlight { background: #dcfce7; border-bottom: 2px solid #22c55e; padding: 2px 4px; border-radius: 3px; cursor: pointer; }
-mark.contradicting-highlight { background: #fee2e2; border-bottom: 2px solid #ef4444; padding: 2px 4px; border-radius: 3px; cursor: pointer; }
-mark.mixed-highlight { background: #fef9c3; border-bottom: 2px solid #eab308; padding: 2px 4px; border-radius: 3px; cursor: pointer; }
-mark.claim-highlight { background: #dbeafe; border-bottom: 2px solid #3b82f6; padding: 2px 4px; border-radius: 3px; cursor: pointer; }
+/* 주장 섹션 */
+.claim-section{margin-bottom:32px;background:#fff;border-radius:14px;border:1px solid #e2e8f0;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.claim-banner{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;flex-wrap:wrap;gap:8px}
+.claim-banner.vt-true{background:#f0fdf4;border-bottom:2px solid #22c55e}
+.claim-banner.vt-false{background:#fef2f2;border-bottom:2px solid #ef4444}
+.claim-banner.vt-mixed{background:#fefce8;border-bottom:2px solid #eab308}
+.claim-banner.vt-outdated{background:#f5f3ff;border-bottom:2px solid #8b5cf6}
+.claim-banner.vt-unknown{background:#f8fafc;border-bottom:2px solid #94a3b8}
+.claim-banner-left{display:flex;align-items:center;gap:8px}
+.verdict-pill{padding:4px 12px;border-radius:14px;font-size:13px;font-weight:700}
+.verdict-pill.vt-true{background:#dcfce7;color:#166534}
+.verdict-pill.vt-false{background:#fee2e2;color:#991b1b}
+.verdict-pill.vt-mixed{background:#fef9c3;color:#854d0e}
+.verdict-pill.vt-outdated{background:#ede9fe;color:#5b21b6}
+.verdict-pill.vt-unknown{background:#f1f5f9;color:#475569}
+.confidence-pill{font-size:12px;font-weight:700;color:#475569;background:#f1f5f9;padding:3px 8px;border-radius:8px}
+.claim-id{font-size:12px;color:#94a3b8;font-weight:600}
+.claim-statement{padding:16px 18px 8px;font-size:16px;font-weight:600;color:#0f172a}
+.verdict-reason{padding:0 18px 14px;font-size:13px;color:#64748b;line-height:1.6}
+.correction-box{margin-top:8px;padding:10px 12px;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;font-size:12px;color:#9a3412}
 
-/* 주장 카드 */
-.claims-section h2 { font-size: 18px; font-weight: 700; margin-bottom: 16px; }
-.claim-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 20px; overflow: hidden; }
-.claim-card.verdict-true { border-left: 4px solid #22c55e; }
-.claim-card.verdict-false { border-left: 4px solid #ef4444; }
-.claim-card.verdict-mixed { border-left: 4px solid #eab308; }
-.claim-card.verdict-outdated { border-left: 4px solid #8b5cf6; }
-.claim-card.verdict-unverifiable { border-left: 4px solid #94a3b8; }
-.claim-card.verdict-unknown { border-left: 4px solid #94a3b8; }
+/* 증거 섹션 */
+.evidence-section{padding:0 18px 18px}
+.evidence-section h3{font-size:14px;font-weight:700;color:#334155;margin-bottom:12px}
+.no-evidence{padding:16px 18px;color:#94a3b8;font-size:13px;font-style:italic}
 
-.claim-header { display: flex; align-items: center; gap: 8px; padding: 14px 20px; background: #f8fafc; border-bottom: 1px solid #f1f5f9; flex-wrap: wrap; }
-.verdict-badge { padding: 4px 12px; border-radius: 16px; font-size: 13px; font-weight: 700; }
-.verdict-badge.verdict-true { background: #dcfce7; color: #166534; }
-.verdict-badge.verdict-false { background: #fee2e2; color: #991b1b; }
-.verdict-badge.verdict-mixed { background: #fef9c3; color: #854d0e; }
-.verdict-badge.verdict-outdated { background: #ede9fe; color: #5b21b6; }
-.verdict-badge.verdict-unverifiable { background: #f1f5f9; color: #475569; }
-.verdict-badge.verdict-unknown { background: #f1f5f9; color: #475569; }
-.claim-id { font-size: 12px; color: #94a3b8; font-weight: 600; }
-.claim-meta { font-size: 12px; color: #94a3b8; margin-left: auto; }
+/* ============================
+   브라우저 프레임 (핵심 UI)
+   ============================ */
+.browser-frame{border:1px solid #d1d5db;border-radius:10px;overflow:hidden;margin-bottom:16px;background:#fff}
+.browser-frame.frame-support{border-color:#86efac}
+.browser-frame.frame-contra{border-color:#fca5a5}
+.browser-frame.frame-neutral{border-color:#d1d5db}
 
-.claim-body { padding: 20px; }
-.claim-text h3 { font-size: 14px; color: #64748b; font-weight: 600; margin-bottom: 6px; }
-.atomic-claim { font-size: 16px; font-weight: 600; color: #0f172a; margin-bottom: 4px; }
-.original-claim { font-size: 13px; color: #94a3b8; font-style: italic; }
+/* 타이틀 바 */
+.browser-titlebar{display:flex;align-items:center;gap:8px;padding:8px 12px;background:#f1f5f9;border-bottom:1px solid #e2e8f0}
+.browser-dots{display:flex;gap:5px}
+.browser-dots span{width:10px;height:10px;border-radius:50%}
+.dot-red{background:#ef4444}
+.dot-yellow{background:#eab308}
+.dot-green{background:#22c55e}
+.browser-url{flex:1;display:flex;align-items:center;gap:4px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:4px 10px;font-size:12px;color:#64748b;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.url-lock{font-size:10px}
+.url-text{overflow:hidden;text-overflow:ellipsis}
+.url-open{font-size:16px;text-decoration:none;color:#6366f1;padding:2px 4px}
+.url-open:hover{color:#4f46e5}
 
-.confidence-section { margin-top: 16px; }
-.confidence-meter { display: flex; align-items: center; gap: 12px; }
-.meter-bar { flex: 1; background: #e2e8f0; border-radius: 6px; height: 10px; overflow: hidden; }
-.meter-fill { height: 100%; border-radius: 6px; transition: width 0.6s ease; }
-.confidence-value { font-size: 14px; font-weight: 700; color: #334155; min-width: 55px; }
+/* 출처 메타 바 */
+.source-meta-bar{display:flex;align-items:center;gap:8px;padding:6px 14px;background:#f8fafc;border-bottom:1px solid #f1f5f9;flex-wrap:wrap}
+.source-name{font-size:12px;font-weight:700;color:#334155}
+.source-stars{color:#f59e0b;font-size:11px}
+.source-score{font-size:11px;color:#64748b;font-weight:600}
+.source-date{font-size:11px;color:#94a3b8}
+.stance-pill{margin-left:auto;font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px}
+.stance-pill.frame-support{background:#dcfce7;color:#166534}
+.stance-pill.frame-contra{background:#fee2e2;color:#991b1b}
+.stance-pill.frame-neutral{background:#f1f5f9;color:#475569}
 
-/* 판정 설명 */
-.verdict-explanation { padding: 0 20px 16px; }
-.verdict-explanation h4 { font-size: 14px; font-weight: 600; color: #475569; margin-bottom: 8px; }
-.verdict-explanation p { font-size: 14px; color: #64748b; line-height: 1.6; }
-.correction-box { margin-top: 10px; padding: 12px; background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; font-size: 13px; color: #9a3412; }
+/* 페이지 본문 */
+.browser-content{padding:16px 18px}
+.page-title{font-size:15px;font-weight:700;color:#0f172a;margin-bottom:10px;line-height:1.4}
+.page-body{font-size:13px;color:#334155;line-height:1.8;white-space:pre-wrap;word-break:break-word}
 
-/* 증거 하이라이트 */
-.evidence-highlights { padding: 0 20px 16px; }
-.evidence-highlights h4 { font-size: 14px; font-weight: 600; color: #475569; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
-.toggle-btn { font-size: 12px; color: #6366f1; cursor: pointer; font-weight: 500; }
-.toggle-btn:hover { text-decoration: underline; }
-.highlights-content.collapsed { display: none; }
-.highlight-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; margin-bottom: 6px; border-radius: 8px; font-size: 14px; }
-.highlight-item.hl-supporting { background: #f0fdf4; border-left: 3px solid #22c55e; }
-.highlight-item.hl-contradicting { background: #fef2f2; border-left: 3px solid #ef4444; }
-.highlight-item.hl-keyfact { background: #eff6ff; border-left: 3px solid #3b82f6; }
-.highlight-item.hl-claim { background: #f1f5f9; border-left: 3px solid #94a3b8; }
-.hl-type-badge { font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; white-space: nowrap; background: rgba(0,0,0,0.05); }
-.hl-text { flex: 1; color: #334155; }
-.hl-source { font-size: 12px; color: #94a3b8; white-space: nowrap; }
-.hl-context { font-size: 12px; color: #94a3b8; margin-top: 4px; }
+/* 하이라이트 마크 */
+mark.hl-support{background:#dcfce7;border-bottom:2px solid #22c55e;padding:1px 3px;border-radius:3px;cursor:help;position:relative}
+mark.hl-contra{background:#fee2e2;border-bottom:2px solid #ef4444;padding:1px 3px;border-radius:3px;cursor:help;position:relative}
+mark.hl-keyfact{background:#dbeafe;border-bottom:2px solid #3b82f6;padding:1px 3px;border-radius:3px;cursor:help;position:relative}
+mark.hl-neutral{background:#f1f5f9;border-bottom:2px solid #94a3b8;padding:1px 3px;border-radius:3px;cursor:help}
+.hl-label{font-size:9px;font-weight:800;text-transform:uppercase;padding:1px 4px;border-radius:3px;margin-right:2px;vertical-align:middle}
+mark.hl-support .hl-label{background:#166534;color:#fff}
+mark.hl-contra .hl-label{background:#991b1b;color:#fff}
+mark.hl-keyfact .hl-label{background:#1d4ed8;color:#fff}
 
-/* 출처 카드 */
-.sources-section { padding: 0 20px 20px; }
-.sources-section h4 { font-size: 14px; font-weight: 600; color: #475569; margin-bottom: 10px; }
-.sources-grid { display: grid; gap: 10px; }
-.source-card { padding: 12px; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px; }
-.source-card.source-supporting { border-left: 3px solid #22c55e; }
-.source-card.source-contradicting { border-left: 3px solid #ef4444; }
-.source-card.source-neutral { border-left: 3px solid #94a3b8; }
-.source-header { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-.authority-badge { color: #f59e0b; font-size: 12px; }
-.source-domain { color: #6366f1; text-decoration: none; font-weight: 600; font-size: 13px; }
-.source-domain:hover { text-decoration: underline; }
-.quality-score { margin-left: auto; font-size: 12px; color: #64748b; font-weight: 600; }
-.source-title { font-weight: 500; color: #334155; margin-bottom: 4px; }
-.source-snippet { color: #64748b; font-size: 13px; line-height: 1.5; }
-.source-snippet .key-fact { color: #0f172a; background: #fef9c3; padding: 1px 3px; border-radius: 3px; }
-.source-stance { margin-top: 8px; }
-.stance-tag { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; }
-.stance-tag.supporting { background: #dcfce7; color: #166534; }
-.stance-tag.contradicting { background: #fee2e2; color: #991b1b; }
-.stance-tag.neutral { background: #f1f5f9; color: #475569; }
+/* 자동 숫자 하이라이트 (약한 강조) */
+.auto-number{background:#fef9c3;padding:0 2px;border-radius:2px}
+
+/* 증거 해석 주석 */
+.annotations{padding:10px 14px;background:#f8fafc;border-top:1px solid #e2e8f0}
+.annotation-header{font-size:11px;font-weight:700;color:#64748b;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
+.annotation-item{display:flex;align-items:flex-start;gap:6px;padding:5px 0;font-size:12px;color:#475569;line-height:1.5}
+.ann-icon{font-size:12px;min-width:14px;text-align:center;margin-top:1px}
+.ann-support .ann-icon{color:#22c55e}
+.ann-contra .ann-icon{color:#ef4444}
+.ann-neutral .ann-icon{color:#94a3b8}
 
 /* 푸터 */
-.report-footer { text-align: center; padding: 24px 0; border-top: 1px solid #e2e8f0; margin-top: 32px; font-size: 13px; color: #94a3b8; }
-.disclaimer { margin-top: 8px; font-style: italic; }
+.report-footer{text-align:center;padding:20px 0;margin-top:24px;font-size:12px;color:#94a3b8;border-top:1px solid #e2e8f0}
+.disclaimer{margin-top:4px;font-style:italic}
 
 /* 반응형 */
-@media (max-width: 640px) {
-    .container { padding: 12px; }
-    .summary-grid { grid-template-columns: repeat(2, 1fr); }
-    .claim-header { flex-direction: column; align-items: flex-start; }
-    .claim-meta { margin-left: 0; }
-    .highlight-legend { flex-direction: column; gap: 6px; }
+@media(max-width:640px){
+    .container{padding:12px}
+    .summary-grid{grid-template-columns:repeat(2,1fr)}
+    .browser-url{display:none}
+    .source-meta-bar{font-size:11px}
 }
 `;
 }
 
-// ═══════════════════════════════════════
-// JavaScript (인터랙션)
-// ═══════════════════════════════════════
-
 function getScript(): string {
     return `
-function toggleSection(btn) {
-    const content = btn.closest('h4').nextElementSibling;
-    if (content.classList.contains('collapsed')) {
-        content.classList.remove('collapsed');
-        btn.textContent = '접기';
-    } else {
-        content.classList.add('collapsed');
-        btn.textContent = '펼치기';
-    }
-}
-
-// 하이라이트 클릭 시 해당 주장 카드로 스크롤
-document.querySelectorAll('mark[data-claim-id]').forEach(mark => {
-    mark.addEventListener('click', () => {
-        const id = mark.getAttribute('data-claim-id');
-        const card = document.getElementById('claim-' + id);
-        if (card) {
-            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            card.style.boxShadow = '0 0 0 3px #6366f1';
-            setTimeout(() => { card.style.boxShadow = ''; }, 2000);
-        }
+// 하이라이트에 마우스 오버 시 툴팁 표시
+document.querySelectorAll('mark[title]').forEach(m => {
+    m.addEventListener('mouseenter', e => {
+        if (!m.getAttribute('title')) return;
+        const tip = document.createElement('div');
+        tip.className = 'tooltip';
+        tip.textContent = m.getAttribute('title');
+        tip.style.cssText = 'position:fixed;background:#0f172a;color:#fff;padding:6px 10px;border-radius:6px;font-size:12px;max-width:280px;z-index:999;pointer-events:none;line-height:1.4';
+        document.body.appendChild(tip);
+        const r = m.getBoundingClientRect();
+        tip.style.left = Math.min(r.left, window.innerWidth - 300) + 'px';
+        tip.style.top = (r.bottom + 6) + 'px';
+        m._tip = tip;
+    });
+    m.addEventListener('mouseleave', () => {
+        if (m._tip) { m._tip.remove(); m._tip = null; }
     });
 });
 `;

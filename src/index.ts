@@ -381,10 +381,10 @@ server.tool(
 
 server.tool(
     "create_visual_report",
-    "팩트체크 결과를 시각적 HTML 보고서로 생성합니다. 원문에서 주장을 하이라이트하고, 증거 텍스트에서 핵심 부분을 색상으로 강조합니다. 녹색=사실 확인, 빨간색=거짓/반박, 노란색=혼합/불확실. 출처 품질 배지와 신뢰도 게이지를 포함한 인터랙티브 HTML을 반환합니다.",
+    "팩트체크 결과를 시각적 HTML 보고서로 생성합니다. 실제 수집한 출처 페이지의 콘텐츠를 브라우저 캡처처럼 보여주고, 그 안에서 핵심 증거 부분을 색상으로 강조합니다. 녹색=지지 증거, 빨간색=반박 증거, 파란색=핵심 수치. 출처 품질 배지와 증거 해석 주석을 포함합니다.",
     {
         title: z.string().describe("보고서 제목"),
-        inputText: z.string().describe("원본 입력 텍스트 (하이라이트 대상)"),
+        inputText: z.string().describe("원본 입력 텍스트 (참고용)"),
         claims: z.array(z.object({
             id: z.number(),
             originalText: z.string().describe("원문에서 추출한 주장 텍스트"),
@@ -401,17 +401,18 @@ server.tool(
                 domainName: z.string(),
                 url: z.string(),
                 title: z.string(),
-                snippet: z.string().describe("출처의 관련 텍스트 (하이라이트 대상)"),
+                snippet: z.string().describe("출처에서 추출한 실제 본문 텍스트 (extract_page_content 결과). 이 텍스트가 브라우저 프레임 안에 표시되고 하이라이트됩니다."),
                 authority: z.string(),
                 qualityScore: z.number(),
                 stance: z.enum(["supporting", "contradicting", "neutral"]).describe("이 출처가 주장을 지지/반박/중립"),
-            })).optional().describe("출처 목록"),
+                publishDate: z.string().optional().describe("출처 발행일 (YYYY-MM-DD)"),
+            })).optional().describe("출처 목록 — snippet에 실제 출처 본문을 넣어야 브라우저 프레임에 표시됩니다"),
             highlights: z.array(z.object({
-                text: z.string().describe("하이라이트할 텍스트"),
+                text: z.string().describe("출처 본문(snippet)에서 하이라이트할 텍스트 조각"),
                 type: z.enum(["claim", "supporting", "contradicting", "key-fact"]).describe("하이라이트 유형"),
-                source: z.string().optional().describe("출처명"),
-                context: z.string().optional().describe("추가 맥락 설명"),
-            })).optional().describe("핵심 증거 하이라이트 목록"),
+                source: z.string().optional().describe("어느 출처의 텍스트인지 (domainName 또는 domain)"),
+                context: z.string().optional().describe("이 하이라이트가 왜 중요한지 설명 (증거 해석 주석으로 표시됨)"),
+            })).optional().describe("출처 본문 내 핵심 증거 하이라이트 — text는 반드시 해당 출처 snippet 안에 존재하는 텍스트여야 합니다"),
         })).describe("검증된 주장 배열"),
     },
     async ({ title, inputText, claims }) => {
@@ -435,6 +436,7 @@ server.tool(
                 authority: s.authority,
                 qualityScore: s.qualityScore,
                 stance: s.stance,
+                publishDate: s.publishDate,
             })),
             highlights: (c.highlights || []).map(h => ({
                 text: h.text,
@@ -474,7 +476,7 @@ server.tool(
                             : 0,
                         searchMode,
                     },
-                    instructions: "HTML을 파일로 저장하여 브라우저에서 열면 인터랙티브 시각적 보고서를 확인할 수 있습니다. 원문의 하이라이트를 클릭하면 해당 주장 카드로 스크롤됩니다.",
+                    instructions: "HTML을 파일로 저장하여 브라우저에서 열면 증거 중심 시각적 보고서를 확인할 수 있습니다. 각 출처가 브라우저 캡처처럼 표시되며, 핵심 증거 부분이 하이라이트됩니다.",
                 }, null, 2),
             }],
         };
