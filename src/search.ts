@@ -1,8 +1,12 @@
 /**
  * search.ts — 실제 HTTP 검색 엔진
- * 
+ *
  * Naver Search API와 Google 검색을 활용하여 실제 웹 검색을 수행합니다.
- * 
+ * API 키가 없으면 DuckDuckGo HTML 스크래핑으로 자동 폴백합니다.
+ *
+ * v1.2 개선사항:
+ * - DuckDuckGo HTML 스크래핑 폴백 (API 키 불필요)
+ *
  * v1.1 개선사항:
  * - 에러 핸들링: 사일런트 실패 → warnings 배열로 사용자에게 전달
  * - Naver/Google 병렬 검색 (Promise.allSettled)
@@ -11,6 +15,8 @@
  * - Rate Limiting 경고 + 재시도 로직 (1회, exponential backoff)
  * - 메모리 기반 캐싱 (TTL 5분)
  */
+
+import { searchDuckDuckGo } from "./duckduckgo-search.js";
 
 export interface SearchResult {
     title: string;
@@ -362,23 +368,45 @@ export async function searchEvidence(
         }
     });
 
-    // API 키가 없으면 폴백 메시지
+    // [v1.2] API 키가 없으면 DuckDuckGo HTML 스크래핑으로 자동 폴백
     if (allResults.length === 0 && warnings.length > 0) {
-        allResults = [{
-            title: `[검색 필요] ${query}`,
-            url: `https://search.naver.com/search.naver?query=${encodeURIComponent(query)}`,
-            snippet: `API 키가 설정되지 않았거나 검색에 실패했습니다. 경고: ${warnings.join("; ")}`,
-            publishDate: null,
-            domain: "search.naver.com",
-            source: "naver",
-        }, {
-            title: `[검색 필요] ${query}`,
-            url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
-            snippet: "Google에서 직접 검색해주세요.",
-            publishDate: null,
-            domain: "google.com",
-            source: "google",
-        }];
+        const hasNaverKey = !!(process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET);
+        const hasGoogleKey = !!(process.env.GOOGLE_API_KEY && process.env.GOOGLE_CSE_ID);
+
+        if (!hasNaverKey && !hasGoogleKey) {
+            warnings.push("[폴백] API 키 미설정 → DuckDuckGo HTML 스크래핑으로 자동 전환");
+            try {
+                const ddgResults = await searchDuckDuckGo({
+                    query: searchOpts.query,
+                    maxResults: searchOpts.maxResults,
+                    language: searchOpts.language,
+                    dateFilter: searchOpts.dateFilter,
+                    domainFilter: searchOpts.domainFilter,
+                }, warnings);
+                allResults.push(...ddgResults);
+            } catch (error: any) {
+                warnings.push(`[DDG] 폴백 검색 실패: ${error.message || "알 수 없는 오류"}`);
+            }
+        }
+
+        // DDG에서도 결과가 없으면 수동 검색 URL 제공
+        if (allResults.length === 0) {
+            allResults = [{
+                title: `[검색 필요] ${query}`,
+                url: `https://search.naver.com/search.naver?query=${encodeURIComponent(query)}`,
+                snippet: `API 키가 설정되지 않았거나 검색에 실패했습니다. 경고: ${warnings.join("; ")}`,
+                publishDate: null,
+                domain: "search.naver.com",
+                source: "naver",
+            }, {
+                title: `[검색 필요] ${query}`,
+                url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+                snippet: "Google에서 직접 검색해주세요.",
+                publishDate: null,
+                domain: "google.com",
+                source: "google",
+            }];
+        }
     }
 
     // 날짜 필터 적용 (클라이언트 사이드 — Google 결과에도 적용)
