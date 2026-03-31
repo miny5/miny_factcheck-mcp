@@ -1,10 +1,21 @@
 #!/usr/bin/env node
 
 /**
- * miny_factcheck-mcp v1.1.0
+ * miny_factcheck-mcp v1.3.0
  *
  * Genspark 수준 고퀄리티 팩트체크 MCP 서버
- * 
+ *
+ * v1.3 개선사항:
+ * - 주장 자동 분해기 (복합 주장 → 원자적 주장 분리)
+ * - 숫자 교차검증 엔진 (주장 vs 증거 수치 비교)
+ * - 증거-주장 관련성 채점기 (TF-IDF + 엔티티 매칭)
+ * - decompose_claim, verify_numbers, score_relevance 도구 추가
+ *
+ * v1.2 개선사항:
+ * - DuckDuckGo HTML 스크래핑 (API 키 없이 검색 가능)
+ * - 시각적 증거 보고서 HTML 생성 (하이라이트 + 색상 강조)
+ * - create_visual_report 도구 추가
+ *
  * v1.1 개선사항:
  * - 에러 핸들링 개선 (사일런트 실패 → warnings)
  * - 검색 병렬 실행 + 캐싱 + Rate Limiting/재시도
@@ -30,10 +41,14 @@ import { detectDuplicates } from "./duplicate-detector.js";
 import { calculateConfidence } from "./confidence.js";
 import { formatReport, type ClaimVerification, type SearchLogEntry, type FullReport } from "./report-formatter.js";
 import { getDomainAuthority } from "./domains.js";
+import { generateVisualReport, type VisualClaimEvidence, type VisualSource, type EvidenceHighlight } from "./visual-evidence.js";
+import { decomposeClaim } from "./claim-decomposer.js";
+import { verifyNumbers } from "./number-verifier.js";
+import { scoreRelevance, scoreMultipleRelevance } from "./relevance-scorer.js";
 
 const server = new McpServer({
     name: "miny_factcheck-mcp",
-    version: "1.1.0",
+    version: "1.3.0",
 });
 
 // ═══════════════════════════════════════
@@ -361,13 +376,196 @@ server.tool(
 );
 
 // ═══════════════════════════════════════
+// Tool 9: create_visual_report
+// ═══════════════════════════════════════
+
+server.tool(
+    "create_visual_report",
+    "팩트체크 결과를 시각적 HTML 보고서로 생성합니다. 원문에서 주장을 하이라이트하고, 증거 텍스트에서 핵심 부분을 색상으로 강조합니다. 녹색=사실 확인, 빨간색=거짓/반박, 노란색=혼합/불확실. 출처 품질 배지와 신뢰도 게이지를 포함한 인터랙티브 HTML을 반환합니다.",
+    {
+        title: z.string().describe("보고서 제목"),
+        inputText: z.string().describe("원본 입력 텍스트 (하이라이트 대상)"),
+        claims: z.array(z.object({
+            id: z.number(),
+            originalText: z.string().describe("원문에서 추출한 주장 텍스트"),
+            atomicClaim: z.string().describe("원자적 주장"),
+            verdict: z.string().describe("판정 (TRUE/FALSE/MIXED 등)"),
+            verdictEmoji: z.string(),
+            confidence: z.number().describe("신뢰도 (0-100)"),
+            category: z.string(),
+            temporalClass: z.string(),
+            explanation: z.string().describe("판정 근거 설명"),
+            correctionSuggestion: z.string().optional().describe("수정 제안 (거짓/혼합인 경우)"),
+            sources: z.array(z.object({
+                domain: z.string(),
+                domainName: z.string(),
+                url: z.string(),
+                title: z.string(),
+                snippet: z.string().describe("출처의 관련 텍스트 (하이라이트 대상)"),
+                authority: z.string(),
+                qualityScore: z.number(),
+                stance: z.enum(["supporting", "contradicting", "neutral"]).describe("이 출처가 주장을 지지/반박/중립"),
+            })).optional().describe("출처 목록"),
+            highlights: z.array(z.object({
+                text: z.string().describe("하이라이트할 텍스트"),
+                type: z.enum(["claim", "supporting", "contradicting", "key-fact"]).describe("하이라이트 유형"),
+                source: z.string().optional().describe("출처명"),
+                context: z.string().optional().describe("추가 맥락 설명"),
+            })).optional().describe("핵심 증거 하이라이트 목록"),
+        })).describe("검증된 주장 배열"),
+    },
+    async ({ title, inputText, claims }) => {
+        const visualClaims: VisualClaimEvidence[] = claims.map(c => ({
+            id: c.id,
+            originalText: c.originalText,
+            atomicClaim: c.atomicClaim,
+            verdict: c.verdict as any,
+            verdictEmoji: c.verdictEmoji,
+            confidence: c.confidence,
+            category: c.category,
+            temporalClass: c.temporalClass,
+            explanation: c.explanation,
+            correctionSuggestion: c.correctionSuggestion,
+            sources: (c.sources || []).map(s => ({
+                domain: s.domain,
+                domainName: s.domainName,
+                url: s.url,
+                title: s.title,
+                snippet: s.snippet,
+                authority: s.authority,
+                qualityScore: s.qualityScore,
+                stance: s.stance,
+            })),
+            highlights: (c.highlights || []).map(h => ({
+                text: h.text,
+                type: h.type,
+                source: h.source,
+                context: h.context,
+            })),
+        }));
+
+        // API 키 상태 확인
+        const hasNaverKey = !!(process.env.NAVER_CLIENT_ID && process.env.NAVER_CLIENT_SECRET);
+        const hasGoogleKey = !!(process.env.GOOGLE_API_KEY && process.env.GOOGLE_CSE_ID);
+        const searchMode = hasNaverKey || hasGoogleKey
+            ? "API 검색"
+            : "DuckDuckGo 무료 검색";
+
+        const html = generateVisualReport({
+            title,
+            inputText,
+            claims: visualClaims,
+            executedAt: new Date().toISOString(),
+            searchMode,
+        });
+
+        return {
+            content: [{
+                type: "text" as const,
+                text: JSON.stringify({
+                    html,
+                    summary: {
+                        totalClaims: claims.length,
+                        trueCount: claims.filter(c => c.verdict === "TRUE" || c.verdict === "LIKELY_TRUE").length,
+                        falseCount: claims.filter(c => c.verdict === "FALSE" || c.verdict === "LIKELY_FALSE").length,
+                        mixedCount: claims.filter(c => c.verdict === "MIXED" || c.verdict === "MISLEADING").length,
+                        avgConfidence: claims.length > 0
+                            ? Math.round(claims.reduce((s, c) => s + c.confidence, 0) / claims.length)
+                            : 0,
+                        searchMode,
+                    },
+                    instructions: "HTML을 파일로 저장하여 브라우저에서 열면 인터랙티브 시각적 보고서를 확인할 수 있습니다. 원문의 하이라이트를 클릭하면 해당 주장 카드로 스크롤됩니다.",
+                }, null, 2),
+            }],
+        };
+    }
+);
+
+// ═══════════════════════════════════════
+// Tool 10: decompose_claim
+// ═══════════════════════════════════════
+
+server.tool(
+    "decompose_claim",
+    "복합 주장을 원자적 주장으로 자동 분해합니다. 접속사 기반 분리(-고, -며, 그리고), 인과관계 분리(때문에, 따라서), 비교 구문 분리(보다, 반면), 숫자+주어 쌍 추출을 수행합니다. 각 주장 간 관계(병렬/인과/대조)도 식별합니다.",
+    {
+        claim: z.string().describe("분해할 복합 주장 텍스트"),
+    },
+    async ({ claim }) => {
+        const result = decomposeClaim(claim);
+        return {
+            content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+        };
+    }
+);
+
+// ═══════════════════════════════════════
+// Tool 11: verify_numbers
+// ═══════════════════════════════════════
+
+server.tool(
+    "verify_numbers",
+    "주장에 포함된 숫자를 증거 텍스트의 숫자와 교차 비교합니다. 정확 일치 / 근사 일치(±5%) / 불일치 / 규모 오류(만↔억) 를 판별합니다. 맥락 기반 매칭으로 동일 주제의 숫자만 비교합니다.",
+    {
+        claimText: z.string().describe("숫자가 포함된 주장 텍스트"),
+        evidenceTexts: z.array(z.object({
+            text: z.string().describe("증거 텍스트 (본문 또는 스니펫)"),
+            source: z.string().describe("출처명 (도메인 또는 제목)"),
+        })).describe("비교할 증거 텍스트 목록"),
+    },
+    async ({ claimText, evidenceTexts }) => {
+        const result = verifyNumbers(claimText, evidenceTexts);
+        return {
+            content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+        };
+    }
+);
+
+// ═══════════════════════════════════════
+// Tool 12: score_relevance
+// ═══════════════════════════════════════
+
+server.tool(
+    "score_relevance",
+    "검색 결과가 주장과 실제로 관련 있는지 채점합니다 (0-100). 핵심 엔티티 일치, TF-IDF 키워드 유사도, 숫자/날짜 일치를 종합 평가합니다. 관련성이 낮은 출처는 제외를 권고합니다. strong(70+) / moderate(45-69) / weak(25-44) / exclude(0-24).",
+    {
+        claim: z.string().describe("검증 대상 주장"),
+        evidences: z.array(z.object({
+            title: z.string().describe("검색 결과 제목"),
+            snippet: z.string().describe("검색 결과 스니펫"),
+            domain: z.string().describe("출처 도메인"),
+        })).describe("관련성을 평가할 검색 결과 목록"),
+    },
+    async ({ claim, evidences }) => {
+        const results = scoreMultipleRelevance(claim, evidences);
+        const summary = {
+            totalEvidences: evidences.length,
+            strong: results.filter(r => r.recommendation === "strong").length,
+            moderate: results.filter(r => r.recommendation === "moderate").length,
+            weak: results.filter(r => r.recommendation === "weak").length,
+            excluded: results.filter(r => r.recommendation === "exclude").length,
+            results: results.map(r => ({
+                index: r.index,
+                domain: evidences[r.index].domain,
+                score: r.score,
+                recommendation: r.recommendation,
+                explanation: r.explanation,
+            })),
+        };
+        return {
+            content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+        };
+    }
+);
+
+// ═══════════════════════════════════════
 // 서버 시작
 // ═══════════════════════════════════════
 
 async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
-    console.error("miny_factcheck-mcp v1.1.0 — 8 tools ready (15 improvements applied)");
+    console.error("miny_factcheck-mcp v1.3.0 — 12 tools ready (accuracy P0: decompose + numbers + relevance)");
 }
 
 main().catch(console.error);
